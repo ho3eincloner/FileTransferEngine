@@ -157,6 +157,23 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(source.read_bytes(), b'sample')
         self.assertEqual(next(self.dst.rglob('*.pdf')).read_bytes(), b'other file')
 
+    def test_legacy_manifest_and_csv_remain_untouched(self):
+        already_done = self.put('legacy.pdf')
+        legacy_path = self.reports / 'transfer_log_old_part000.csv'
+        legacy_content = b'datetime,source_fullpath\r\nold,legacy.pdf\r\n'
+        legacy_path.write_bytes(legacy_content)
+        with sqlite3.connect(self.db) as conn:
+            conn.execute('CREATE TABLE done_files (rel_path TEXT PRIMARY KEY)')
+            conn.execute("INSERT INTO done_files VALUES ('legacy.pdf')")
+        self.put('new.pdf')
+        self.engine().run()
+        self.assertTrue(already_done.exists())
+        self.assertEqual(legacy_path.read_bytes(), legacy_content)
+        self.assertEqual(len(self.csv_rows()), 1)
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute('SELECT rel_path FROM done_files').fetchall(),
+                             [('legacy.pdf',)])
+
     def test_ambiguous_destination_not_overwritten(self):
         source = self.put()
         engine = self.engine()
