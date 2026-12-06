@@ -1,3 +1,6 @@
+import argparse
+import os
+import stat
 import csv
 import logging
 import logging.handlers
@@ -6,7 +9,6 @@ import sys
 import time
 import uuid
 import re
-import glob
 from dataclasses import dataclass
 from pathlib import Path
 from datetime import datetime, timedelta
@@ -22,10 +24,8 @@ SOURCE_DIR: Path   # پوشه مبدا -- از کاربر گرفته می‌شو
 DEST_DIR: Path     # پوشه مقصد -- از کاربر گرفته می‌شود
 REPORT_DIR: Path   # پوشه گزارش‌ها -- از کاربر گرفته می‌شود
 
-DRY_RUN = False         # True = فقط شبیه‌سازی و گزارش، بدون انتقال واقعی
-                         # پس از بررسی گزارش‌ها، برای اجرای واقعی False کنید
-
-RUN_CONTINUOUSLY = True          # True = اجرای شبانه‌روزی (حلقه پیوسته)؛ False = فقط یک دور و خروج
+# Preview one pass by default. Destructive moves require --execute.
+RUN_CONTINUOUSLY = False
 SCAN_INTERVAL_SECONDS = 300      # فاصله بین هر دور اسکن در حالت شبانه‌روزی (ثانیه) -- فقط وقتی RUN_CONTINUOUSLY=True
 
 STABLE_FILE_MIN_AGE_SECONDS = 15  # اگر فایلی کمتر از این مدت از آخرین تغییرش گذشته باشد،
@@ -148,7 +148,7 @@ def _iter_source_files(source_root: Path):
     در نظر گرفته می‌شوند). فقط یک بار کل درخت پوشه‌ها پیمایش می‌شود."""
     exts = {e.lower() for e in FILE_EXTENSIONS}
     for f in source_root.rglob("*"):
-        if f.is_file() and f.suffix.lower() in exts:
+        if not f.is_symlink() and f.is_file() and f.suffix.lower() in exts:
             yield f
 
 
@@ -275,155 +275,196 @@ class TransferResult:
     sub_document_number: str
     second_guid: str
     folder_code: str
+    timestamp: str
 
 
 # ============================================================
 # مدیریت فهرست ازسرگیری (Resume) -- مبتنی بر SQLite
 # ============================================================
+def _file_identity(path: Path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(f"Not a regular file: {path}")
+    if not info.st_ino:
+        raise OSError(f"Filesystem does not provide a stable file identity: {path}")
+    return ":".join(map(str, (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)))
+
+
+def _sync_directory(path: Path):
+    # Windows does not expose a portable directory fsync.
+    if os.name == "posix":
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _move_no_clobber(src: Path, dst: Path):
+    if os.name == "nt":
+        # Windows rename fails if the destination exists.
+        src.rename(dst)
+    else:
+        # POSIX rename can replace a destination created after our existence
+        # check. Link fails atomically on collision; finish() handles a crash
+        # between linking and unlinking.
+        os.link(src, dst, follow_symlinks=False)
+        _sync_directory(dst.parent)
+        src.unlink()
+
+
 class ResumeManifest:
-    """فهرست مسیرهای نسبی فایل‌های مبدا که قبلاً با موفقیت منتقل شده‌اند.
-    در صورت قطع برنامه، در اجرای بعدی این فایل‌ها نادیده گرفته می‌شوند.
+    """SQLite stores the intent before rename, and is the authoritative report."""
 
-    برخلاف نسخه‌ی قبلی (فایل JSON که کل فهرست را در حافظه نگه می‌داشت و در
-    هر اجرا کامل خوانده/بازنویسی می‌شد)، این نسخه از یک پایگاه داده SQLite
-    استفاده می‌کند: نه چیزی در حافظه انباشته می‌شود، نه در پایان لازم است
-    کل فهرست از نو نوشته شود -- برای مهاجرتی با میلیون‌ها فایل که ممکن است
-    هفته‌ها طول بکشد، این تفاوت مهمی در مصرف حافظه و سرعت راه‌اندازی دارد."""
+    CSV_HEADER = ["datetime", "source_fullpath", "first_guid", "document_number",
+                  "sub_document_number", "second_guid", "folder_code"]
 
-    def __init__(self, db_path: Path):
-        self.db_path = db_path
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
-        self.conn.execute(
-            "CREATE TABLE IF NOT EXISTS done_files (rel_path TEXT PRIMARY KEY)"
-        )
-        self.conn.commit()
+    def __init__(self, db_path: Path, rotate_limit: int):
+        self.conn = sqlite3.connect(str(db_path), timeout=30)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA synchronous=FULL")
+        self.conn.executescript("""
+            CREATE TABLE IF NOT EXISTS done_files (rel_path TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS transfer_journal (
+                id INTEGER PRIMARY KEY,
+                source_root TEXT NOT NULL, dest_root TEXT NOT NULL,
+                src TEXT NOT NULL, dst TEXT NOT NULL UNIQUE,
+                identity TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
+                stamp TEXT NOT NULL, first_guid TEXT NOT NULL,
+                doc TEXT NOT NULL, subdoc TEXT NOT NULL,
+                second_guid TEXT NOT NULL, folder TEXT NOT NULL
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS journal_pending_src
+                ON transfer_journal(src) WHERE state = 'pending';
+            CREATE INDEX IF NOT EXISTS journal_pending_scope
+                ON transfer_journal(source_root, dest_root) WHERE state = 'pending';
+            CREATE TABLE IF NOT EXISTS dirty_report_parts (part INTEGER PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS journal_config (
+                key TEXT PRIMARY KEY, value INTEGER NOT NULL
+            );
+        """)
+        if rotate_limit < 1:
+            self.close()
+            raise ValueError("CSV_ROTATE_LIMIT must be positive")
+        with self.conn:
+            self.conn.execute(
+                "INSERT OR IGNORE INTO journal_config VALUES ('rotate_limit', ?)", (rotate_limit,)
+            )
+            previous_limit = self.conn.execute(
+                "SELECT value FROM journal_config WHERE key='rotate_limit'"
+            ).fetchone()[0]
+        if previous_limit != rotate_limit:
+            self.close()
+            raise ValueError(f"Existing journal requires CSV_ROTATE_LIMIT={previous_limit}")
 
-    def is_done(self, rel_path: str) -> bool:
-        cur = self.conn.execute(
-            "SELECT 1 FROM done_files WHERE rel_path = ? LIMIT 1", (rel_path,)
-        )
-        return cur.fetchone() is not None
+    def is_legacy_done(self, rel_path: str) -> bool:
+        return self.conn.execute(
+            "SELECT 1 FROM done_files WHERE rel_path = ?", (rel_path,)
+        ).fetchone() is not None
 
-    def mark_done(self, rel_path: str):
-        self.conn.execute(
-            "INSERT OR IGNORE INTO done_files (rel_path) VALUES (?)", (rel_path,)
-        )
-        self.conn.commit()
+    def stage(self, source_root, dest_root, src, result, identity):
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            row = self.conn.execute(
+                "SELECT id, dest_root FROM transfer_journal WHERE src=? AND state='pending'",
+                (str(src),),
+            ).fetchone()
+            if row:
+                if row["dest_root"] != str(dest_root):
+                    raise OSError(f"Pending move for {src} belongs to a different destination")
+                return row["id"]
+            cursor = self.conn.execute("""
+                INSERT INTO transfer_journal
+                    (source_root, dest_root, src, dst, identity, stamp, first_guid,
+                     doc, subdoc, second_guid, folder)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (str(source_root), str(dest_root), str(src), str(result.dst), identity,
+                  result.timestamp, result.first_guid, result.document_number,
+                  result.sub_document_number, result.second_guid, result.folder_code))
+            return cursor.lastrowid
+
+    def pending(self, source_root, dest_root):
+        return self.conn.execute("""
+            SELECT id FROM transfer_journal
+            WHERE state='pending' AND source_root=? AND dest_root=? ORDER BY id
+        """, (str(source_root), str(dest_root))).fetchall()
+
+    def finish(self, transfer_id, rotate_limit):
+        # Serialize recovery and the rename against another process using this journal.
+        # The pending row was committed in stage(), before this transaction started.
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            row = self.conn.execute(
+                "SELECT * FROM transfer_journal WHERE id=?", (transfer_id,)
+            ).fetchone()
+            if row["state"] == "moved":
+                return False
+            src, dst = Path(row["src"]), Path(row["dst"])
+            if (not _is_nested_or_same(src.resolve(), Path(row["source_root"])) or
+                    not _is_nested_or_same(dst.resolve(), Path(row["dest_root"]))):
+                raise OSError("Source or destination escaped its configured root")
+            source_identity, dest_identity = _file_identity(src), _file_identity(dst)
+            expected = row["identity"]
+            if dest_identity == expected:
+                if source_identity == expected:
+                    # POSIX link succeeded, but unlink did not complete.
+                    _sync_directory(dst.parent)
+                    src.unlink()
+                # Otherwise the exact staged file already reached the destination;
+                # a new file at the old name is not touched.
+            elif source_identity == expected and dest_identity is None:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if dst.parent.stat().st_dev != src.stat().st_dev:
+                    raise OSError("Source and destination must be on the same filesystem")
+                _move_no_clobber(src, dst)
+                if _file_identity(dst) != expected:
+                    raise OSError(f"Could not verify the moved file: {dst}")
+            else:
+                raise OSError(f"Move needs manual reconciliation: {src} -> {dst}")
+            _sync_directory(dst.parent)
+            if src.parent.exists():
+                _sync_directory(src.parent)
+            self.conn.execute("UPDATE transfer_journal SET state='moved' WHERE id=?", (transfer_id,))
+            self.conn.execute("INSERT OR IGNORE INTO dirty_report_parts VALUES (?)",
+                              ((transfer_id - 1) // rotate_limit,))
+            return True
+
+    def export_reports(self, base_name, rotate_limit):
+        parts = self.conn.execute("SELECT part FROM dirty_report_parts ORDER BY part").fetchall()
+        for (part,) in parts:
+            target = base_name.parent / f"{base_name.name}_v2_part{part:04d}.csv"
+            temp = target.with_name(f".{target.name}.{uuid.uuid4()}.tmp")
+            try:
+                # Mark clean only after the new complete part has been flushed and published.
+                # If interrupted, the part is regenerated from SQLite, not appended twice.
+                with self.conn:
+                    self.conn.execute("BEGIN IMMEDIATE")
+                    if not self.conn.execute(
+                        "SELECT 1 FROM dirty_report_parts WHERE part=?", (part,)
+                    ).fetchone():
+                        continue
+                    rows = self.conn.execute("""
+                        SELECT stamp, src, first_guid, doc, subdoc, second_guid, folder
+                        FROM transfer_journal
+                        WHERE id > ? AND id <= ? AND state='moved' ORDER BY id
+                    """, (part * rotate_limit, (part + 1) * rotate_limit))
+                    with temp.open("x", encoding="utf-8-sig", newline="") as output:
+                        writer = csv.writer(output)
+                        writer.writerow(self.CSV_HEADER)
+                        writer.writerows(rows)
+                        output.flush()
+                        os.fsync(output.fileno())
+                    temp.replace(target)
+                    _sync_directory(target.parent)
+                    self.conn.execute("DELETE FROM dirty_report_parts WHERE part=?", (part,))
+            finally:
+                temp.unlink(missing_ok=True)
 
     def close(self):
         self.conn.close()
-
-
-# ============================================================
-# مدیریت گزارش CSV با چرخش خودکار
-# ============================================================
-class CsvReporter:
-    """گزارش‌گیری CSV با چرخش پس از رسیدن به سقف رکورد.
-    از utf-8-sig برای سازگاری کامل با اکسل فارسی استفاده می‌شود.
-
-    برخلاف نسخه قبلی، در هر بار اجرای برنامه یک فایل کاملاً جدید ساخته نمی‌شود؛
-    بلکه ابتدا پوشه گزارش بررسی می‌شود، آخرین فایل part موجود پیدا می‌شود و اگر
-    تعداد رکوردهای آن هنوز به سقف نرسیده باشد، نوشتن به همان فایل با حالت الحاقی
-    (append) ادامه پیدا می‌کند. فقط وقتی یک فایل به سقف رکورد برسد، فایل part
-    بعدی ساخته می‌شود."""
-
-    CSV_HEADER = ["datetime", "source_fullpath", "first_guid", "document_number", "sub_document_number", "second_guid", "folder_code"]
-    PART_PATTERN = re.compile(r"_part(\d{3})\.csv$")
-
-    def __init__(self, base_name: Path, rotate_limit: int):
-        self.base_name = base_name
-        self.rotate_limit = rotate_limit
-        self.part_index = 0
-        self.row_count = 0
-        self._file = None
-        self._writer = None
-        self._resume_or_open()
-
-    def _find_latest_part(self):
-        """جستجوی آخرین فایل part موجود در پوشه گزارش (اگر وجود داشته باشد)."""
-        pattern = str(self.base_name.parent / f"{self.base_name.name}_*_part*.csv")
-        candidates = glob.glob(pattern)
-        if not candidates:
-            return None
-
-        best_path = None
-        best_index = -1
-        for path_str in candidates:
-            match = self.PART_PATTERN.search(path_str)
-            if not match:
-                continue
-            idx = int(match.group(1))
-            if idx > best_index:
-                best_index = idx
-                best_path = path_str
-        if best_path is None:
-            return None
-        return Path(best_path), best_index
-
-    def _count_rows(self, path: Path) -> int:
-        """شمارش تعداد رکوردهای موجود (بدون احتساب سطر عنوان)."""
-        try:
-            with open(path, "r", newline="", encoding="utf-8-sig") as f:
-                return max(sum(1 for _ in csv.reader(f)) - 1, 0)
-        except OSError:
-            return 0
-
-    def _resume_or_open(self):
-        latest = self._find_latest_part()
-
-        if latest is not None:
-            latest_path, latest_index = latest
-            existing_rows = self._count_rows(latest_path)
-            if existing_rows < self.rotate_limit:
-                # فایل موجود هنوز جا دارد؛ به همان فایل الحاق می‌کنیم
-                self._file = open(latest_path, "a", newline="", encoding="utf-8-sig")
-                self._writer = csv.writer(self._file)
-                self.part_index = latest_index
-                self.row_count = existing_rows
-                print(f"[گزارش] ادامه نوشتن در فایل موجود: {latest_path} (رکوردهای فعلی: {existing_rows:,})")
-                return
-            else:
-                # فایل موجود پر شده؛ باید فایل part بعدی ساخته شود
-                self.part_index = latest_index + 1
-        else:
-            self.part_index = 0
-
-        self._open_new_part()
-
-    def _open_new_part(self):
-        if self._file:
-            self._file.close()
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filename = self.base_name.parent / (
-            f"{self.base_name.name}_{stamp}_part{self.part_index:03d}.csv"
-        )
-        self._file = open(filename, "w", newline="", encoding="utf-8-sig")
-        self._writer = csv.writer(self._file)
-        self._writer.writerow(self.CSV_HEADER)
-        self.row_count = 0
-        print(f"[گزارش] فایل جدید ایجاد شد: {filename}")
-
-    def write_success(self, src: Path, first_guid: str, document_number: str, sub_document_number: str, second_guid: str, folder_code: str):
-        if self.row_count >= self.rotate_limit:
-            self.part_index += 1
-            self._open_new_part()
-        self._writer.writerow([
-            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            str(src),
-            first_guid,
-            document_number,
-            sub_document_number,
-            second_guid,
-            folder_code,
-        ])
-        self._file.flush()
-        self.row_count += 1
-
-    def close(self):
-        if self._file:
-            self._file.close()
-            self._file = None
 
 
 # ============================================================
@@ -435,11 +476,10 @@ class TransferEngine:
     از ازسرگیری پس از قطع برنامه هم پشتیبانی می‌کند."""
 
     def __init__(self, source: Path, dest: Path, dry_run: bool):
-        self.source = source
-        self.dest = dest
+        self.source = source.resolve()
+        self.dest = dest.resolve()
         self.dry_run = dry_run
-        self.reporter = CsvReporter(CSV_BASE_NAME, CSV_ROTATE_LIMIT)
-        self.manifest = ResumeManifest(MANIFEST_DB_FILE)
+        self.manifest = None if dry_run else ResumeManifest(MANIFEST_DB_FILE, CSV_ROTATE_LIMIT)
         self.stats = {
             "total": 0,
             "transferred": 0,
@@ -447,31 +487,9 @@ class TransferEngine:
             "skipped_not_stable": 0,
             "dry_run": 0,
             "errors": 0,
-            "unlogged_transfers": 0,
         }
         self.total_files = 0
         self.cycle_number = 0
-
-    # --------------------------------------------------------
-    def _try_with_retries(self, func, description: str) -> bool:
-        """اجرای func را تا REPORT_RETRY_ATTEMPTS بار تلاش می‌کند.
-        اگر در هر مرحله (حتی تلاش دوم یا سوم) موفق شود، هیچ‌چیزی در لاگ ثبت
-        نمی‌شود، چون نتیجه نهایی موفق بوده. فقط وقتی همه تلاش‌ها شکست بخورند،
-        یک خطای واحد (با آخرین پیام خطا) ثبت می‌شود؛ خودش هیچ استثنایی رو
-        بیرون نمی‌ده."""
-        last_error = None
-        for attempt in range(1, REPORT_RETRY_ATTEMPTS + 1):
-            try:
-                func()
-                return True
-            except Exception as e:
-                last_error = e
-                if attempt < REPORT_RETRY_ATTEMPTS:
-                    time.sleep(REPORT_RETRY_DELAY_SECONDS)
-        logger.error(
-            f"«{description}» پس از {REPORT_RETRY_ATTEMPTS} تلاش ناموفق ماند؛ آخرین خطا: {last_error}"
-        )
-        return False
 
     # --------------------------------------------------------
     def _call_with_retries(self, func, description: str):
@@ -602,7 +620,10 @@ class TransferEngine:
         second_guid = uuid.uuid4()
         new_name = f"{first_guid}{src.suffix.lower()}"
         dst = self.dest / time_folders / new_name
-        size = src.stat().st_size
+        identity = _file_identity(src)
+        if identity is None:
+            raise FileNotFoundError(src)
+        size = int(identity.split(":")[2])
 
         document_number, match_method = self._extract_document_number(src)
         sub_document_number = self._extract_sub_document_number(src)
@@ -615,17 +636,14 @@ class TransferEngine:
             sub_document_number=sub_document_number,
             second_guid=str(second_guid),
             folder_code=folder_code,
+            timestamp=now.strftime("%Y-%m-%d %H:%M:%S"),
         )
 
         if self.dry_run:
             return result
 
-        dst.parent.mkdir(parents=True, exist_ok=True)
-
-        src.replace(dst)
-        if src.exists():
-            raise OSError("فایل مبدا پس از جابه‌جایی هنوز وجود دارد")
-
+        transfer_id = self.manifest.stage(self.source, self.dest, src, result, identity)
+        self.manifest.finish(transfer_id, CSV_ROTATE_LIMIT)
         return result
 
     # --------------------------------------------------------
@@ -639,6 +657,15 @@ class TransferEngine:
             print(f"\n########## دور شماره {self.cycle_number} ##########")
 
         print(f"در حال یافتن فایل‌ها (پسوندهای مجاز: {', '.join(FILE_EXTENSIONS)}) ...")
+        self.stats = {k: 0 for k in self.stats}
+        if self.manifest:
+            for (transfer_id,) in self.manifest.pending(self.source, self.dest):
+                try:
+                    self.manifest.finish(transfer_id, CSV_ROTATE_LIMIT)
+                except OSError as exc:
+                    self.stats["errors"] += 1
+                    logger.error("Pending transfer %s: %s", transfer_id, exc)
+
         # فقط یک بار کل درخت پوشه‌ها پیمایش می‌شود؛ نتیجه در حافظه نگه داشته
         # می‌شود تا هم برای شمارش کل و هم برای پردازش واقعی استفاده شود
         # (به‌جای پیمایش دوباره‌ی جداگانه برای شمارش، مثل نسخه قبلی)
@@ -658,8 +685,6 @@ class TransferEngine:
         print("=" * 60)
         logger.info(f"شروع دور {self.cycle_number} | حالت: {mode} | تعداد فایل: {self.total_files}")
 
-        self.stats = {k: 0 for k in self.stats}  # آمار هر دور جداگانه شمرده می‌شود
-
         for src in files:
             self.stats["total"] += 1
 
@@ -668,7 +693,7 @@ class TransferEngine:
 
             rel_key = str(src.relative_to(self.source))
 
-            if self.manifest.is_done(rel_key):
+            if self.manifest and self.manifest.is_legacy_done(rel_key):
                 self.stats["skipped_resume"] += 1
                 continue
 
@@ -691,28 +716,14 @@ class TransferEngine:
             if self.dry_run:
                 self.stats["dry_run"] += 1
             else:
-                report_ok = self._try_with_retries(
-                    lambda: self.reporter.write_success(
-                        src, result.first_guid, result.document_number,
-                        result.sub_document_number, result.second_guid, result.folder_code
-                    ),
-                    f"ثبت ردیف گزارش برای «{src}»",
-                )
-                manifest_ok = self._try_with_retries(
-                    lambda: self.manifest.mark_done(rel_key),
-                    f"ثبت ازسرگیری برای «{src}»",
-                )
                 self.stats["transferred"] += 1
-                if not (report_ok and manifest_ok):
-                    self.stats["unlogged_transfers"] += 1
-                    logger.error(
-                        f"هشدار: فایل «{src}» با موفقیت به «{result.dst}» منتقل شد "
-                        f"(اندازه: {result.size} بایت، شناسه اول: {result.first_guid}، "
-                        f"شناسه دوم: {result.second_guid}، شماره مدرک: {result.document_number}، "
-                        f"شماره فرعی: {result.sub_document_number}، نوع مدرک: {result.folder_code}) "
-                        f"ولی ثبت آن در گزارش یا فهرست ازسرگیری پس از {REPORT_RETRY_ATTEMPTS} "
-                        f"تلاش ناموفق ماند. این مورد نیاز به بررسی و ثبت دستی دارد."
-                    )
+
+        if self.manifest:
+            try:
+                self.manifest.export_reports(CSV_BASE_NAME, CSV_ROTATE_LIMIT)
+            except OSError as exc:
+                self.stats["errors"] += 1
+                logger.error("CSV export incomplete; SQLite retains transfer records: %s", exc)
 
         elapsed = time.time() - start
         self._print_summary(elapsed)
@@ -741,8 +752,8 @@ class TransferEngine:
                   "با اجرای مجدد، فایل‌های قبلاً منتقل‌شده به‌طور خودکار رد می‌شوند.")
             logger.warning("توقف دستی توسط کاربر")
         finally:
-            self.reporter.close()
-            self.manifest.close()
+            if self.manifest:
+                self.manifest.close()
 
     # --------------------------------------------------------
     def _print_progress(self, start: float):
@@ -761,7 +772,6 @@ class TransferEngine:
         print(f"ردشده (ازسرگیری) : {self.stats['skipped_resume']:,}")
         print(f"رد شده (در حال نوشتن): {self.stats['skipped_not_stable']:,}")
         print(f"خطاها            : {self.stats['errors']:,}")
-        print(f"ثبت‌نشده         : {self.stats['unlogged_transfers']:,}")
         print(f"سرعت             : {speed:.2f} فایل بر ثانیه")
         print(f"زمان سپری‌شده     : {timedelta(seconds=int(elapsed))}")
         print(f"زمان باقی‌مانده   : {timedelta(seconds=int(eta_seconds))} (تخمینی برای همین اجرا)")
@@ -777,23 +787,21 @@ class TransferEngine:
         print(f"  ردشده (در حال نوشتن)  : {self.stats['skipped_not_stable']:,}")
         print(f"  شبیه‌سازی‌شده          : {self.stats['dry_run']:,}")
         print(f"  خطاها                 : {self.stats['errors']:,}")
-        print(f"  منتقل‌شده ولی ثبت‌نشده : {self.stats['unlogged_transfers']:,}")
         print(f"  زمان اجرا             : {elapsed:,.1f} ثانیه")
         print("=" * 60)
         if self.stats["errors"]:
             print(f"[هشدار] جزئیات خطاها در فایل {LOG_FILE} ثبت شده است.")
-        if self.stats["unlogged_transfers"]:
-            print(
-                f"[هشدار مهم] {self.stats['unlogged_transfers']:,} فایل با موفقیت منتقل شده "
-                f"ولی در گزارش یا فهرست ازسرگیری ثبت نشده‌اند. جزئیات کامل هرکدام "
-                f"(مسیر مقصد، اندازه، شناسه دوم) در فایل {LOG_FILE} موجود است."
-            )
         if self.dry_run:
-            print("[یادآوری] برای اجرای واقعی، DRY_RUN را به False تغییر دهید.")
+            print("[یادآوری] برای اجرای واقعی، برنامه را با --execute اجرا کنید.")
         logger.info(f"پایان دور {self.cycle_number} | آمار: {self.stats}")
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Preview or move document files.")
+    parser.add_argument("--execute", action="store_true", help="Allow real moves")
+    parser.add_argument("--watch", action="store_true", help="Repeat the scan continuously")
+    args = parser.parse_args()
+    RUN_CONTINUOUSLY = args.watch
     try:
         SOURCE_DIR, DEST_DIR, REPORT_DIR = get_user_paths()
     except KeyboardInterrupt:
@@ -802,5 +810,5 @@ if __name__ == "__main__":
 
     configure_report_paths(REPORT_DIR)
 
-    engine = TransferEngine(SOURCE_DIR, DEST_DIR, DRY_RUN)
+    engine = TransferEngine(SOURCE_DIR, DEST_DIR, dry_run=not args.execute)
     engine.run()
